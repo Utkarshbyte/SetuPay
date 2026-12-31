@@ -2,6 +2,8 @@
 
 > **Non-NFC Offline Cryptographic BLE + QR Payment & Settlement Mesh**
 
+> *Happy New Year 2027! Kicked off on Jan 1, 2027 — zero internet, zero NFC, pure cryptography.* 🎉
+
 **SetuPay** enables zero-internet, zero-NFC digital payments on any budget smartphone. While NPCI's **UPI Lite X** requires an NFC chip (missing on 85%+ of sub-₹10,000 Android phones in India) and standard UPI fails during massive tower congestion (e.g., Prayagraj Magh Mela, rural dead zones), SetuPay lets buyers and merchants transact offline using **cryptographic QR handshakes** and a **Bluetooth Low Energy (BLE) store-and-forward mesh**.
 
 ---
