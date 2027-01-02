@@ -6,6 +6,8 @@ import base64
 import hashlib
 import json
 import os
+import secrets
+import zlib
 from typing import Any
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
@@ -262,3 +264,55 @@ def verify_offline_packet(
         return False, "invalid_buyer_signature"
 
     return True, "ok"
+
+
+_QR_WIRE_PREFIX = "SP1:"
+_CHALLENGE_PREFIX = "SPC1:"
+
+
+def compute_packet_hash(cert: dict[str, Any], token: dict[str, Any]) -> str:
+    """Compute a deterministic hash for BLE/mesh packet deduplication."""
+    return sha256_hex(canonical_json_bytes({"cert": cert, "token": token}))
+
+
+def encode_qr_packet(payload: dict[str, Any]) -> str:
+    """Compress and encode a JSON packet into a compact 'SP1:...' QR string."""
+    compressed = zlib.compress(canonical_json_bytes(payload), level=9)
+    return _QR_WIRE_PREFIX + b64u_encode(compressed)
+
+
+def decode_qr_packet(qr_text: str) -> dict[str, Any]:
+    """Decode a compact 'SP1:...' QR string back into a JSON dictionary."""
+    if not qr_text.startswith(_QR_WIRE_PREFIX):
+        raise ValueError("unsupported_qr_prefix")
+    raw = zlib.decompress(b64u_decode(qr_text[len(_QR_WIRE_PREFIX) :]))
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("invalid_qr_payload")
+    return data
+
+
+def build_challenge_qr(merchant_id: str, amount_paise: int, ttl_seconds: int = 120) -> str:
+    """Generate a compact merchant Challenge QR with a fresh cryptographic nonce."""
+    if amount_paise <= 0 or amount_paise > MAX_OFFLINE_TX_PAISE:
+        raise ValueError(f"amount_paise must be between 1 and {MAX_OFFLINE_TX_PAISE}")
+    challenge = {
+        "m": merchant_id,
+        "a": amount_paise,
+        "n": b64u_encode(secrets.token_bytes(16)),
+        "ttl": ttl_seconds,
+    }
+    return _CHALLENGE_PREFIX + b64u_encode(canonical_json_bytes(challenge))
+
+
+def parse_challenge_qr(qr_text: str) -> dict[str, Any]:
+    """Parse a 'SPC1:...' merchant Challenge QR into normalized fields."""
+    if not qr_text.startswith(_CHALLENGE_PREFIX):
+        raise ValueError("unsupported_challenge_prefix")
+    data = json.loads(b64u_decode(qr_text[len(_CHALLENGE_PREFIX) :]).decode("utf-8"))
+    return {
+        "merchant_id": data["m"],
+        "amount_paise": int(data["a"]),
+        "nonce": data["n"],
+        "ttl_seconds": int(data["ttl"]),
+    }
