@@ -71,3 +71,35 @@ Because full OS-level background BLE mesh networking takes longer to stabilize a
 2. Pay **₹200** via Dynamic QR / BLE → Merchant verifies signatures offline and confirms **Paid**.
 3. Packet hops to a 3rd **"Bridge" phone**; reconnect *only* the Bridge phone to 4G → Merchant ledger settles atomically.
 4. **Double-Spend Test:** Buyer attempts to spend the same **₹200** (`counter=n`) at a 2nd stall while still in Airplane Mode → Bridge syncs → Settlement engine catches the forked hash-chain and flags the non-repudiable cryptographic fraud proof live on screen.
+
+---
+
+## Phase 1 Quickstart (Settlement Engine)
+
+```bash
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+
+# Run the settlement server
+uvicorn setupay.app:app --app-dir src --reload
+
+# Run integration & security tests
+pytest -v
+```
+
+### Core API Endpoints
+- `GET /keys/public` — Bank `Ed25519` & `X25519` public keys
+- `POST /wallets/load` — Fund an offline wallet epoch & issue Spend-Authority Cert
+- `POST /settle` — Atomically settle a single signed packet or E2E encrypted relay envelope
+- `POST /settle/batch` — Bridge-node batch flush (returns per-packet `SETTLED`, `ALREADY_SETTLED`, `CONFLICT`, `REJECTED`)
+- `POST /wallets/{wallet_id}/reconcile` — Close epoch and compute refundable unspent balance
+- `GET /merchants/{merchant_id}/settlements` — Merchant settled transaction log
+- `GET /fraud-proofs` & `POST /admin/backup` — Protected by `X-Admin-Key` when `SETUPAY_ADMIN_KEY` is configured
+
+
+---
+
+## Engineering Log & ADRs
+
+Architecture decisions and implementation incidents across Phases 1–4 are tracked in [docs/engineering-log.md](docs/engineering-log.md).
