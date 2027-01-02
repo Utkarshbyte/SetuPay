@@ -422,6 +422,61 @@ class SettlementLedger:
             ).fetchone()
             return dict(row) if row is not None else None
 
+    def list_merchant_settlements(
+        self, merchant_id: str, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """List settled offline transactions for a given merchant."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, wallet_id, epoch_id, counter, token_hash,
+                       amount_paise, nonce, settled_at
+                FROM settlements
+                WHERE merchant_id = ?
+                ORDER BY id DESC LIMIT ?
+                """,
+                (merchant_id, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def reconcile_wallet(self, wallet_id: str) -> dict[str, Any]:
+        """Close an active wallet epoch and compute refundable unspent balance."""
+        now = int(time.time())
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                wallet = conn.execute(
+                    "SELECT * FROM wallets WHERE wallet_id = ?",
+                    (wallet_id,),
+                ).fetchone()
+                if wallet is None:
+                    conn.execute("ROLLBACK")
+                    raise KeyError("wallet_not_found")
+                if wallet["status"] == "FROZEN":
+                    conn.execute("ROLLBACK")
+                    raise PermissionError("wallet_frozen_due_to_fraud")
+
+                refundable_paise = max(0, wallet["cap_paise"] - wallet["spent_paise"])
+                conn.execute(
+                    """
+                    UPDATE wallets
+                    SET cap_paise = spent_paise, expires_at = ?, updated_at = ?
+                    WHERE wallet_id = ?
+                    """,
+                    (now, now, wallet_id),
+                )
+                conn.execute("COMMIT")
+                return {
+                    "wallet_id": wallet_id,
+                    "epoch_id": wallet["epoch_id"],
+                    "spent_paise": wallet["spent_paise"],
+                    "refunded_paise": refundable_paise,
+                    "reconciled_at": now,
+                }
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
     def list_fraud_proofs(self, limit: int = 50) -> list[dict[str, Any]]:
         """List recorded cryptographic fraud proofs."""
         with self._connect() as conn:

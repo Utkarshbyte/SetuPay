@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import time
 from collections import defaultdict, deque
@@ -29,6 +31,13 @@ class SettleRequest(BaseModel):
     cert: dict[str, Any] | None = None
     token: dict[str, Any] | None = None
     envelope: dict[str, str] | None = None
+
+
+class BatchSettleRequest(BaseModel):
+    packets: list[SettleRequest] = Field(min_length=1, max_length=100)
+
+
+logger = logging.getLogger("setupay.settlement")
 
 
 def create_app(
@@ -96,33 +105,66 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-    @app.post("/settle")
-    def settle(req: SettleRequest) -> dict[str, Any]:
+    def _resolve_packet(req: SettleRequest) -> tuple[dict[str, Any], dict[str, Any]]:
         if req.envelope is not None:
             try:
                 decrypted = decrypt_envelope(ledger.get_x25519_private_key(), req.envelope)
-                cert = decrypted["cert"]
-                token = decrypted["token"]
+                return decrypted["cert"], decrypted["token"]
             except (InvalidTag, KeyError, ValueError) as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="invalid_encrypted_envelope",
-                ) from exc
-        elif req.cert is not None and req.token is not None:
-            cert = req.cert
-            token = req.token
-        else:
+                raise ValueError("invalid_encrypted_envelope") from exc
+        if req.cert is not None and req.token is not None:
+            return req.cert, req.token
+        raise ValueError("provide either envelope or cert+token")
+
+    @app.post("/settle")
+    def settle(req: SettleRequest) -> dict[str, Any]:
+        try:
+            cert, token = _resolve_packet(req)
+        except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="provide either envelope or cert+token",
-            )
+                detail=str(exc),
+            ) from exc
 
         result = ledger.settle_packet(cert=cert, token=token)
+        logger.info(
+            json.dumps(
+                {
+                    "event": "settle_packet",
+                    "status": result.get("status"),
+                    "wallet_id": result.get("wallet_id"),
+                    "counter": result.get("counter"),
+                }
+            )
+        )
         if result["status"] in ("DOUBLE_SPEND_DETECTED", "FRAUD_DETECTED"):
             return JSONResponse(status_code=status.HTTP_409_CONFLICT, content=result)
         if result["status"] == "REJECTED":
             return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content=result)
         return result
+
+    @app.post("/settle/batch")
+    def settle_batch(req: BatchSettleRequest) -> dict[str, Any]:
+        results: list[dict[str, Any]] = []
+        counts = {"SETTLED": 0, "ALREADY_SETTLED": 0, "CONFLICT": 0, "REJECTED": 0}
+        for item in req.packets:
+            try:
+                cert, token = _resolve_packet(item)
+                res = ledger.settle_packet(cert=cert, token=token)
+            except ValueError as exc:
+                res = {"status": "REJECTED", "reason": str(exc)}
+
+            st = res.get("status", "REJECTED")
+            if st in ("DOUBLE_SPEND_DETECTED", "FRAUD_DETECTED"):
+                counts["CONFLICT"] += 1
+            elif st in counts:
+                counts[st] += 1
+            else:
+                counts["REJECTED"] += 1
+            results.append(res)
+
+        logger.info(json.dumps({"event": "settle_batch", "counts": counts}))
+        return {"summary": counts, "results": results}
 
     @app.get("/wallets/{wallet_id}")
     def get_wallet(wallet_id: str) -> dict[str, Any]:
@@ -131,12 +173,30 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="wallet_not_found")
         return wallet
 
+    @app.post("/wallets/{wallet_id}/reconcile")
+    def reconcile_wallet(wallet_id: str) -> dict[str, Any]:
+        try:
+            return ledger.reconcile_wallet(wallet_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
     @app.get("/merchants/{merchant_id}")
     def get_merchant(merchant_id: str) -> dict[str, Any]:
         merchant = ledger.get_merchant_balance(merchant_id)
         if merchant is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="merchant_not_found")
         return merchant
+
+    @app.get("/merchants/{merchant_id}/settlements")
+    def get_merchant_settlements(merchant_id: str, limit: int = 50) -> dict[str, Any]:
+        return {
+            "merchant_id": merchant_id,
+            "settlements": ledger.list_merchant_settlements(
+                merchant_id, limit=min(max(limit, 1), 200)
+            ),
+        }
 
     @app.get("/fraud-proofs")
     def list_fraud_proofs(
